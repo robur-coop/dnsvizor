@@ -546,6 +546,56 @@ module type RESOLVER = sig
 
   val primary_data : t -> Dns_trie.t
   val update_primary_data : t -> Dns_trie.t -> unit
+module Daemon (Resolver : RESOLVER) = struct
+
+  let update_dns_for_static_hosts (t : t) domain resolver no_hosts hostname =
+    let trie = Resolver.primary_data resolver in
+    let trie, changed =
+      if Option.equal Domain_name.equal t.domain domain then (trie, false)
+      else (insert_dns_soa (remove_dns_soa trie t.domain) domain, true)
+    in
+    let hosts =
+      match t.net.Net.config with
+      | Some dhcp -> dhcp.Dhcp_server.Config.hosts
+      | None -> []
+    in
+    let trie =
+      List.fold_left
+        (fun trie (host : Dhcp_server.Config.host) ->
+          let need_update =
+            changed
+            || not
+                 (List.exists
+                    (fun (dhcp : Dhcp_server.Config.host) ->
+                      String.equal host.hostname dhcp.hostname
+                      && Option.equal
+                           (fun a b -> Ipaddr.V4.compare a b = 0)
+                           host.fixed_addr dhcp.fixed_addr)
+                    t.hosts)
+          in
+          if need_update then
+            match host.fixed_addr with
+            | Some ip ->
+                insert_dns_records trie host.hostname domain (Ipaddr.V4 ip)
+            | None ->
+                Logs.warn (fun m ->
+                    m "No address recorded for %s, thus no DNS record"
+                      host.hostname);
+                trie
+          else trie)
+        trie hosts
+    in
+    let trie =
+      if changed && not no_hosts then
+        insert_dns_records trie
+          (Domain_name.to_string hostname)
+          domain
+          (Ipaddr.V4 (Ipaddr.V4.Prefix.address t.ipv4))
+      else trie
+    in
+    t.domain <- domain;
+    t.hosts <- hosts;
+    Resolver.update_primary_data resolver trie
 end
 
 module Dhcp_dns (Resolver : RESOLVER) = struct
