@@ -22,5 +22,8 @@ jobs:
           git fetch --quiet --no-tags --depth=1 origin "$GITHUB_SHA"
           git checkout --quiet "$GITHUB_SHA"
 
+      - name: Vendor dependencies
+        run: eval `opam env` && mfetch
+
       - name: Build unikernel
         run: eval `opam env` && dune build
