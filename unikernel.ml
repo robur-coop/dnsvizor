@@ -80,9 +80,7 @@ module Net = struct
   let handle_dhcp t config buf =
     match Dhcp_wire.pkt_of_buf buf (Cstruct.length buf) with
     | Error `Not_dhcp -> ()
-    | Error (`Msg e) ->
-        Logs.err (fun m -> m "Can't parse packet: %s" e);
-        ()
+    | Error (`Msg e) -> Logs.err (fun m -> m "Can't parse packet: %s" e)
     | Ok pkt -> (
         let now = Ptime.to_float_s (Mkernel.now ()) |> Int32.of_float in
         match Dhcp_server.Input.input_pkt config t.leases pkt now with
@@ -95,14 +93,9 @@ module Net = struct
             t.leases <- leases;
             Logs.debug (fun m ->
                 m "Received packet %a - updated lease database" Dhcp_wire.pp_pkt
-                  pkt);
-            ()
-        | Dhcp_server.Input.Warning w ->
-            Logs.warn (fun m -> m "%s" w);
-            ()
-        | Dhcp_server.Input.Error e ->
-            Logs.err (fun m -> m "%s" e);
-            ()
+                  pkt)
+        | Dhcp_server.Input.Warning w -> Logs.warn (fun m -> m "%s" w)
+        | Dhcp_server.Input.Error e -> Logs.err (fun m -> m "%s" e)
         | Dhcp_server.Input.Reply (reply, lease_opt, leases) -> (
             let res =
               match lease_opt with
@@ -1880,9 +1873,7 @@ let setup_stack ~name ipv4 gateway ipv6 ipv6_gateway =
       let* ipv4_state = IPv4.create eth arpv4 ?gateway ~cidr:ipv4 () in
       let* ipv6_state, ipv6d = IPv6.create eth ipv6 ?gateway:ipv6_gateway in
       let icmpv4 = ICMPv4.handler ipv4_state in
-      let tcpd, tcp =
-        Mnet.TCP.create ~name:"dnsvizor" ipv4_state ipv6_state
-      in
+      let tcpd, tcp = Mnet.TCP.create ~name:"dnsvizor" ipv4_state ipv6_state in
       let udp = Mnet.UDP.create ipv4_state ipv6_state in
       IPv4.set_handler ipv4_state (ipv4_handler icmpv4 udp tcp);
       IPv6.set_handler ipv6_state (ipv6_handler ipv6_state udp tcp);
@@ -1921,49 +1912,53 @@ let ca_key_doc =
    ed25519) plus a colon. For a RSA key, the user can also specify bits: \
    \"rsa:4096:foo=\"."
 
-   (** nameserver_of_string is copied from dns_client_mirage https://github.com/mirage/ocaml-dns/blob/main/mirage/client/dns_client_mirage.ml#L76-L117 and slightly modifieed. *)
+(** nameserver_of_string is copied from dns_client_mirage
+    https://github.com/mirage/ocaml-dns/blob/main/mirage/client/dns_client_mirage.ml#L76-L117
+    and slightly modifieed. *)
 let nameserver_of_string str =
-    let ( let* ) = Result.bind in
-    match String.split_on_char ':' str with
-      | "tls" :: rest ->
-        let str = String.concat ":" rest in
-        ( match String.split_on_char '!' str with
-          | [ nameserver ] ->
-            let* ipaddr, port = Ipaddr.with_port_of_string ~default:853 nameserver in
-            let* authenticator = Ca_certs_nss.authenticator () in
-            let* tls = Tls.Config.client ~authenticator () in
-            Ok (`Tcp, `Tls (tls, ipaddr, port))
-          | nameserver :: opt_hostname :: authenticator ->
-            let* ipaddr, port = Ipaddr.with_port_of_string ~default:853 nameserver in
-            let peer_name, data =
-              match
-                let* dn = Domain_name.of_string opt_hostname in
-                Domain_name.host dn
-              with
-              | Ok hostname -> Some hostname, String.concat "!" authenticator
-              | Error _ -> None, String.concat "!" (opt_hostname :: authenticator)
-            in
-            let* authenticator =
-              if data = "" then
-                Ca_certs_nss.authenticator ()
-              else
-                let* a = X509.Authenticator.of_string data in
-                Ok (a (fun () -> Some (Mirage_ptime.now ())))
-            in
-            let* tls = Tls.Config.client ~authenticator ?peer_name () in
-            Ok (`Tcp, `Tls (tls, ipaddr, port))
-          | [] -> assert false )
-      | "tcp" :: nameserver ->
-        let str = String.concat ":" nameserver in
-        let* ipaddr, port = Ipaddr.with_port_of_string ~default:53 str in
-        Ok (`Tcp, `Plaintext (ipaddr, port))
-      | "udp" :: nameserver ->
-        let str = String.concat ":" nameserver in
-        let* ipaddr, port = Ipaddr.with_port_of_string ~default:53 str in
-        Ok (`Udp, `Plaintext (ipaddr, port))
-      | _ ->
-        Error (`Msg ("Unable to decode nameserver " ^ str))
-    
+  let ( let* ) = Result.bind in
+  match String.split_on_char ':' str with
+  | "tls" :: rest -> (
+      let str = String.concat ":" rest in
+      match String.split_on_char '!' str with
+      | [ nameserver ] ->
+          let* ipaddr, port =
+            Ipaddr.with_port_of_string ~default:853 nameserver
+          in
+          let* authenticator = Ca_certs_nss.authenticator () in
+          let* tls = Tls.Config.client ~authenticator () in
+          Ok (`Tcp, `Tls (tls, ipaddr, port))
+      | nameserver :: opt_hostname :: authenticator ->
+          let* ipaddr, port =
+            Ipaddr.with_port_of_string ~default:853 nameserver
+          in
+          let peer_name, data =
+            match
+              let* dn = Domain_name.of_string opt_hostname in
+              Domain_name.host dn
+            with
+            | Ok hostname -> (Some hostname, String.concat "!" authenticator)
+            | Error _ ->
+                (None, String.concat "!" (opt_hostname :: authenticator))
+          in
+          let* authenticator =
+            if data = "" then Ca_certs_nss.authenticator ()
+            else
+              let* a = X509.Authenticator.of_string data in
+              Ok (a (fun () -> Some (Mirage_ptime.now ())))
+          in
+          let* tls = Tls.Config.client ~authenticator ?peer_name () in
+          Ok (`Tcp, `Tls (tls, ipaddr, port))
+      | [] -> assert false)
+  | "tcp" :: nameserver ->
+      let str = String.concat ":" nameserver in
+      let* ipaddr, port = Ipaddr.with_port_of_string ~default:53 str in
+      Ok (`Tcp, `Plaintext (ipaddr, port))
+  | "udp" :: nameserver ->
+      let str = String.concat ":" nameserver in
+      let* ipaddr, port = Ipaddr.with_port_of_string ~default:53 str in
+      Ok (`Udp, `Plaintext (ipaddr, port))
+  | _ -> Error (`Msg ("Unable to decode nameserver " ^ str))
 
 let accept_router_advertisements =
   let doc =
