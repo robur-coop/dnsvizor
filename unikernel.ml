@@ -1915,6 +1915,56 @@ let setup_stack name =
   $ Mnet_cli.ipv4 $ Mnet_cli.ipv4_gateway $ Mnet_cli.ipv6
   $ Mnet_cli.ipv6_gateway
 
+let ca_key_doc =
+  "The seed (base64 encoded) used to generate the private key for the \
+   certificate. The seed can be prepended by the type of the key (rsa or \
+   ed25519) plus a colon. For a RSA key, the user can also specify bits: \
+   \"rsa:4096:foo=\"."
+
+   (** nameserver_of_string is copied from dns_client_mirage https://github.com/mirage/ocaml-dns/blob/main/mirage/client/dns_client_mirage.ml#L76-L117 and slightly modifieed. *)
+let nameserver_of_string str =
+    let ( let* ) = Result.bind in
+    match String.split_on_char ':' str with
+      | "tls" :: rest ->
+        let str = String.concat ":" rest in
+        ( match String.split_on_char '!' str with
+          | [ nameserver ] ->
+            let* ipaddr, port = Ipaddr.with_port_of_string ~default:853 nameserver in
+            let* authenticator = Ca_certs_nss.authenticator () in
+            let* tls = Tls.Config.client ~authenticator () in
+            Ok (`Tcp, `Tls (tls, ipaddr, port))
+          | nameserver :: opt_hostname :: authenticator ->
+            let* ipaddr, port = Ipaddr.with_port_of_string ~default:853 nameserver in
+            let peer_name, data =
+              match
+                let* dn = Domain_name.of_string opt_hostname in
+                Domain_name.host dn
+              with
+              | Ok hostname -> Some hostname, String.concat "!" authenticator
+              | Error _ -> None, String.concat "!" (opt_hostname :: authenticator)
+            in
+            let* authenticator =
+              if data = "" then
+                Ca_certs_nss.authenticator ()
+              else
+                let* a = X509.Authenticator.of_string data in
+                Ok (a (fun () -> Some (Mirage_ptime.now ())))
+            in
+            let* tls = Tls.Config.client ~authenticator ?peer_name () in
+            Ok (`Tcp, `Tls (tls, ipaddr, port))
+          | [] -> assert false )
+      | "tcp" :: nameserver ->
+        let str = String.concat ":" nameserver in
+        let* ipaddr, port = Ipaddr.with_port_of_string ~default:53 str in
+        Ok (`Tcp, `Plaintext (ipaddr, port))
+      | "udp" :: nameserver ->
+        let str = String.concat ":" nameserver in
+        let* ipaddr, port = Ipaddr.with_port_of_string ~default:53 str in
+        Ok (`Udp, `Plaintext (ipaddr, port))
+      | _ ->
+        Error (`Msg ("Unable to decode nameserver " ^ str))
+    
+
 let accept_router_advertisements =
   let doc =
     Arg.info ~docs:Manpage.s_none
