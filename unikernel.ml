@@ -4,20 +4,6 @@ let mirage_pen = 49836l
 module Tags = Set.Make (String)
 module TagsMap = Map.Make (Tags)
 
-type env = { tcp : Mnet.TCP.state }
-
-type intermediate_config = {
-  dhcp_hosts :
-    (string list * Macaddr.t list * string * Ipaddr.V4.t option) list;
-  dhcp_range : (Ipaddr.V4.t * Ipaddr.V4.t option * int option) option;
-  dhcp_options : Dhcp_wire.dhcp_option list;
-  tagged_dhcp_options : Dhcp_wire.dhcp_option list TagsMap.t;
-  domain : [ `raw ] Domain_name.t option;
-  no_hosts : bool;
-  dnssec : bool;
-  bogus_priv : bool;
-}
-
 let merge_tagged t1 t2 =
   let merge _tags o1 o2 =
     match (o1, o2) with
@@ -162,15 +148,10 @@ module Net = struct
     let lease_expired _ = () in
     { net; config = None; leases; lease_acquired; lease_expired }
 
-  let disconnect _ =
-    Logs.warn (fun m -> m "ignoring disconnect");
-    ()
-
   let mac t = Macaddr.of_octets_exn (Mkernel.Net.mac t.net :> string)
-  let mtu t = Mkernel.Net.mtu t.net
 end
-
-type t = {
+type env = {
+  stack : custom_stack;
   net : Net.t;
   mac : Macaddr.t;
   ipv4 : Ipaddr.V4.Prefix.t;
@@ -181,6 +162,18 @@ type t = {
   mutable domain : [ `raw ] Domain_name.t option;
   mutable hosts : Dhcp_server.Config.host list;
   mutable configuration : string;
+}
+
+type intermediate_config = {
+  dhcp_hosts :
+    (string list * Macaddr.t list * string * Ipaddr.V4.t option) list;
+  dhcp_range : (Ipaddr.V4.t * Ipaddr.V4.t option * int option) option;
+  dhcp_options : Dhcp_wire.dhcp_option list;
+  tagged_dhcp_options : Dhcp_wire.dhcp_option list TagsMap.t;
+  domain : [ `raw ] Domain_name.t option;
+  no_hosts : bool;
+  dnssec : bool;
+  bogus_priv : bool;
 }
 
 let process_config configuration =
@@ -402,7 +395,7 @@ let of_commandline mac configuration ipv4 ipv4_gateway mirage_dhcp
   in
   (config, dhcp_configuration, domain, no_hosts, dnssec, bogus_priv)
 
-let update_configuration (t : t) config
+let update_configuration (t : env) config
     (parsed_config : Dnsvizor.Config_parser.config) =
   let ( let+ ) x f = Result.map f x in
   let+ dhcp_configuration, domain, no_hosts, dnssec, bogus_priv =
@@ -1652,18 +1645,6 @@ let rng =
   in
   Mkernel.map fn Mkernel.[] |> Mkernel.finally Mirage_crypto_rng_mkernel.kill
 
-let http =
-  let h1 =
-    H1.Config.
-      {
-        default with
-        read_buffer_size = 0x4000;
-        response_buffer_size = 0x4000;
-        response_body_buffer_size = 0x4000;
-      }
-  in
-  `H1 h1
-
 open Cmdliner
 open Dnsvizor
 
@@ -2019,12 +2000,6 @@ let valid_bits str =
     let bits = int_of_string str in
     bits >= 89
   with _ -> false
-
-let ca_key_doc =
-  "The seed (base64 encoded) used to generate the private key for the \
-   certificate. The seed can be prepended by the type of the key (rsa or \
-   ed25519) plus a colon. For a RSA key, the user can also specify bits: \
-   \"rsa:4096:foo=\"."
 
 let ca_key =
   let ( let* ) = Result.bind in
