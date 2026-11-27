@@ -36,6 +36,7 @@ depends: [
   "mnet-tls"
   "dns-server"
   "dns-certify"
+  "grenier"
   "ca-certs-nss"
   "x509" {>= "1.2.0"}
   "vifu"
