@@ -150,6 +150,24 @@ module Net = struct
 
   let mac t = Macaddr.of_octets_exn (Mkernel.Net.mac t.net :> string)
 end
+
+type custom_stack = {
+  ethd : Ethernet.daemon;
+  arpv4d : ARPv4.daemon;
+  icmpv4 : ICMPv4.daemon;
+  ipv6d : IPv6.daemon;
+  tcpd : Mnet.TCP.daemon;
+  ipv4 : IPv4.t;
+  ipv6 : IPv6.t;
+}
+
+let configured_ips (t : custom_stack) =
+  let ipv4s = IPv4.addresses t.ipv4 in
+  let ipv6s = IPv6.addresses t.ipv6 in
+  let ipv4s = List.map (fun v -> Ipaddr.V4 v) ipv4s in
+  let ipv6s = List.map (fun v -> Ipaddr.V6 v) ipv6s in
+  List.rev_append ipv6s ipv4s
+
 type env = {
   stack : custom_stack;
   net : Net.t;
@@ -1810,40 +1828,92 @@ module Dnsmasq = struct
     @ List.map (fun x -> `Dhcp_host x) dhcp_host
 end
 
-let static_asset_response ~etag =
-  let etag = Fmt.str {|"%s"|} (Ohex.encode etag) in
-  fun ~mime ~content req (_server : Vifu.Server.t) _env ->
-    let open Vifu.Response.Syntax in
-    let hdrs = Vifu.Request.headers req in
-    match Vifu.Headers.get hdrs "if-none-match" with
-    | Some etag' when String.equal etag etag' ->
-        let* () = Vifu.Response.with_string req "" in
-        Vifu.Response.respond `Not_modified
-    | _ ->
-        let* () = Vifu.Response.add ~field:"Content-Type" mime in
-        let* () = Vifu.Response.add ~field:"ETag" etag in
-        let* () = Vifu.Response.with_string req content in
-        Vifu.Response.respond `OK
+let kill_stack t =
+  Mnet.TCP.kill t.tcpd;
+  IPv6.kill t.ipv6d;
+  ICMPv4.kill t.icmpv4;
+  ARPv4.kill t.arpv4d;
+  Ethernet.kill t.ethd
 
-let routes () =
-  let open Vifu.Route in
-  let open Vifu.Uri in
-  [
-    get (rel / "main.js" /?? nil)
-    --> static_asset_response ~mime:"text/javascript;charset=utf-8"
-          ~content:Assets.main_js ~etag:Etag.main_js;
-  ]
+let ethernet_handler arpv4 ipv4 ipv6 pkt =
+  match pkt.Ethernet.protocol with
+  | Ethernet.ARPv4 -> ARPv4.transfer arpv4 pkt
+  | Ethernet.IPv4 -> IPv4.input ipv4 pkt
+  | Ethernet.IPv6 -> IPv6.input ipv6 pkt
 
-let run stack _dns_cache _dns_upstream _dns_blocklist _dns_block
-    _strip_clone_from_hostname _accept_router_advertisements _hostname
-    _tlstunnel_server _tlstunnel_key _dns_server _dns_key _ca_key _no_tls
-    _opportunistic_tls _qname_minimisation _mirage_dhcp dhcp_config
-    _mirage_certify _name _password https_port =
-  Mkernel.(run [ rng; stack ]) @@ fun _rng (_, tcp, _udp) () ->
-  let config = Dnsmasq.dnsmasq dhcp_config in
-  let cfg = Vifu.Config.v ~http https_port in
-  let env = { tcp } in
-  Vifu.run ~cfg tcp (routes ()) env
+let ipv4_handler icmpv4 udp tcp ((hdr, payload) as pkt) =
+  match hdr.IPv4.protocol with
+  | 1 -> ICMPv4.transfer icmpv4 pkt
+  | 6 ->
+      let payload =
+        match payload with
+        | IPv4.Slice { Slice.buf; off; len } -> Bstr.sub ~off ~len buf
+        | IPv4.String str -> Bstr.of_string str
+      in
+      let src = Ipaddr.V4 hdr.IPv4.src and dst = Ipaddr.V4 hdr.IPv4.dst in
+      Mnet.TCP.handler tcp src dst payload
+  | 17 -> Mnet.UDP.handler_ipv4 udp pkt
+  | _ -> ()
+
+let ipv6_handler _ipv6 udp tcp ~protocol src dst payload =
+  let payload =
+    match payload with
+    | IPv6.Slice { Slice.buf; off; len } -> Bstr.sub ~off ~len buf
+    | IPv6.String str -> Bstr.of_string str
+  in
+  match protocol with
+  | 6 ->
+      let src = Ipaddr.V6 src and dst = Ipaddr.V6 dst in
+      Mnet.TCP.handler tcp src dst payload
+  | 17 -> Mnet.UDP.handler_ipv6 udp src dst payload
+  | _ -> ()
+
+let setup_stack ~name ipv4 gateway ipv6 ipv6_gateway =
+  let fn mnet () =
+    let net = Net.connect mnet in
+    let mac = Net.mac net in
+    let connect () =
+      let ( let* ) = Result.bind in
+      let* ethd, eth = Ethernet.create ~mtu:(Mkernel.Net.mtu mnet) mac mnet in
+      let ipaddr = Ipaddr.V4.Prefix.address ipv4 in
+      let* arpv4d, arpv4 = ARPv4.create ~ipaddr eth in
+      let* ipv4_state = IPv4.create eth arpv4 ?gateway ~cidr:ipv4 () in
+      let* ipv6_state, ipv6d = IPv6.create eth ipv6 ?gateway:ipv6_gateway in
+      let icmpv4 = ICMPv4.handler ipv4_state in
+      let tcpd, tcp =
+        Mnet.TCP.create ~name:"dnsvizor" ipv4_state ipv6_state
+      in
+      let udp = Mnet.UDP.create ipv4_state ipv6_state in
+      IPv4.set_handler ipv4_state (ipv4_handler icmpv4 udp tcp);
+      IPv6.set_handler ipv6_state (ipv6_handler ipv6_state udp tcp);
+      let fn = ethernet_handler arpv4 ipv4_state ipv6_state in
+      Ethernet.set_handler eth (Net.on_packet net);
+      Ethernet.extend_handler_with eth fn;
+      let stack =
+        {
+          ethd;
+          arpv4d;
+          icmpv4;
+          ipv6d;
+          tcpd;
+          ipv4 = ipv4_state;
+          ipv6 = ipv6_state;
+        }
+      in
+      Ok (stack, net, ipv4, gateway, tcp, udp)
+    in
+    match connect () with
+    | Ok res -> res
+    | Error _ -> failwith "Failed to initialize network stack"
+  in
+  Mkernel.(map fn [ net name ])
+  |> Mkernel.finally (fun (stack, _, _, _, _, _) -> kill_stack stack)
+
+let setup_stack name =
+  let open Term in
+  const (setup_stack ~name)
+  $ Mnet_cli.ipv4 $ Mnet_cli.ipv4_gateway $ Mnet_cli.ipv6
+  $ Mnet_cli.ipv6_gateway
 
 let accept_router_advertisements =
   let doc =
@@ -2086,7 +2156,7 @@ let name =
 let term =
   let open Term in
   const (fun _ -> run)
-  $ Mnet_cli.setup_logs $ Mnet_cli.setup "service" $ dns_cache $ dns_upstream
+  $ Mnet_cli.setup_logs $ setup_stack "service" $ dns_cache $ dns_upstream
   $ dns_blocklist $ dns_block $ strip_clone_from_hostname
   $ accept_router_advertisements $ hostname $ tlstunnel_server $ tlstunnel_key
   $ dns_server $ dns_key $ ca_key $ no_tls $ opportunistic_tls
