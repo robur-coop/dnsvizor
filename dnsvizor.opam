@@ -49,7 +49,9 @@ depends: [
   "hxd"
   "mcrunch"
   "mfetch"
+  "ocaml-solo5"
   "mirage-crypto-rng-mkernel"
   "alcotest" {with-test & >= "1.8.0"}
+  "ocamlformat" {with-test & = "0.29.0"}
 ]
 available: arch != "arm32" & arch != "x86_32"

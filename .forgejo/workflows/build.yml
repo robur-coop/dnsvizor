@@ -20,7 +20,10 @@ jobs:
           git checkout --quiet "$GITHUB_SHA"
 
       - name: Install dependencies
-        run: eval `opam env` && opam install --confirm-level=unsafe-yes --deps-only -t . ocaml-solo5 mfetch mcrunch
+        run: eval `opam env` && opam install --confirm-level=unsafe-yes --deps-only -t .
+
+      - name: Check formatting
+        run: eval `opam env` && dune build @fmt
 
       - name: Fetch vendored sources
         run: eval `opam env` && mfetch fetch
