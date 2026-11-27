@@ -1,6 +1,6 @@
 opam-version: "2.0"
 synopsis:     "Library implementing DNSvizor things"
-name:         "miragevpn"
+name:         "dnsvizor"
 homepage:     "https://github.com/robur-coop/dnsvizor"
 dev-repo:     "git+https://github.com/robur-coop/dnsvizor.git"
 bug-reports:  "https://github.com/robur-coop/dnsvizor/issues"
@@ -16,33 +16,39 @@ build: [
 ]
 
 depends: [
-  "dune" {>= "2.9"}
+  "dune" {>= "3.0"}
   "ocaml" {>= "5.4"}
   "odoc" {with-doc}
 
-  "angstrom" { >= "0.14.0" }
+  "angstrom" {>= "0.14.0"}
   "fmt" {>= "0.9.0"}
   "ipaddr" {>= "5.6.0"}
   "cmdliner" {>= "1.2.0"}
   "logs" {>= "0.7.0"}
   "ohex" {>= "0.2.0"}
-  "charrua" {>= "2.1.0"}
+  "charrua" {>= "3.2.1"}
   "mkernel"
   "mnet"
   "mnet-cli"
+  "mnet-happy-eyeballs"
   "mnet-dns"
   "mnet-dhcp"
   "mnet-tls"
   "dns-server"
   "dns-certify"
+  "ca-certs-nss"
+  "x509" {>= "1.2.0"}
   "vifu"
   "mhttp"
   "utcp"
   "gmp"
-  "fmt"
   "tyxml"
   "ptime"
+  "duration"
   "digestif"
+  "hxd"
+  "mcrunch"
+  "mfetch"
   "mirage-crypto-rng-mkernel"
   "alcotest" {with-test & >= "1.8.0"}
 ]

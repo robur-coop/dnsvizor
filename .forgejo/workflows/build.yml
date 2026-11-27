@@ -6,13 +6,10 @@ jobs:
     runs-on: ["FreeBSD"]
     steps:
       - name: Setup opam
-        run: opam init -a --comp=5.2.0 default http://192.168.0.16
+        run: opam init -a --comp=5.4.1 default http://192.168.0.16
 
       - name: Update opam
         run: opam update
-
-      - name: Setup MirageOS
-        run: eval `opam env` && opam install --confirm-level=unsafe-yes "ocaml-solo5"
 
       - name: 'checkout'
         run: |
@@ -22,8 +19,14 @@ jobs:
           git fetch --quiet --no-tags --depth=1 origin "$GITHUB_SHA"
           git checkout --quiet "$GITHUB_SHA"
 
-      - name: Vendor dependencies
-        run: eval `opam env` && mfetch
+      - name: Install dependencies
+        run: eval `opam env` && opam install --confirm-level=unsafe-yes --deps-only -t . ocaml-solo5 mfetch mcrunch
+
+      - name: Fetch vendored sources
+        run: eval `opam env` && mfetch fetch
 
       - name: Build unikernel
-        run: eval `opam env` && dune build
+        run: eval `opam env` && dune build --profile=release ./unikernel.exe
+
+      - name: Run tests
+        run: eval `opam env` && dune runtest
