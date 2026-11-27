@@ -540,15 +540,79 @@ let rec clean_dhcp_db (t : Net.t) () =
   List.iter t.lease_expired rm_leases;
   clean_dhcp_db t ()
 
-  (*TODO: placeholder resolver. *)
-module type RESOLVER = sig
-  type t
+type blocklist_trigger = {
+  mutex : Miou.Mutex.t;
+  condition : Miou.Condition.t;
+  mutable pending : bool;
+}
 
-  val primary_data : t -> Dns_trie.t
-  val update_primary_data : t -> Dns_trie.t -> unit
-module Daemon (Resolver : RESOLVER) = struct
+let create_blocklist_trigger () =
+  {
+    mutex = Miou.Mutex.create ();
+    condition = Miou.Condition.create ();
+    pending = true;
+  }
 
-  let update_dns_for_static_hosts (t : t) domain resolver no_hosts hostname =
+let signal_blocklist_trigger tr =
+  Miou.Mutex.protect tr.mutex @@ fun () ->
+  tr.pending <- true;
+  Miou.Condition.signal tr.condition
+
+let wait_blocklist_trigger tr () =
+  Miou.Mutex.protect tr.mutex @@ fun () ->
+  while not tr.pending do
+    Miou.Condition.wait tr.condition tr.mutex
+  done;
+  tr.pending <- false;
+  `Update
+
+let static_asset_response ~etag =
+  let etag = Fmt.str {|"%s"|} (Ohex.encode etag) in
+  fun ~mime ~content req (_server : Vifu.Server.t) _env ->
+    let open Vifu.Response.Syntax in
+    let hdrs = Vifu.Request.headers req in
+    match Vifu.Headers.get hdrs "if-none-match" with
+    | Some etag' when String.equal etag etag' ->
+        let* () = Vifu.Response.with_string req "" in
+        Vifu.Response.respond `Not_modified
+    | _ ->
+        let* () = Vifu.Response.add ~field:"Content-Type" mime in
+        let* () = Vifu.Response.add ~field:"ETag" etag in
+        let* () = Vifu.Response.with_string req content in
+        Vifu.Response.respond `OK
+
+let http =
+  let h1 =
+    H1.Config.
+      {
+        default with
+        read_buffer_size = 0x4000;
+        response_buffer_size = 0x4000;
+        response_body_buffer_size = 0x4000;
+      }
+  and h2 =
+    H2.Config.
+      {
+        default with
+        read_buffer_size = 0x4000;
+        request_body_buffer_size = 0x4000;
+        response_body_buffer_size = 0x4000;
+      }
+  in
+  `Both (h1, h2)
+
+module Daemon = struct
+  type daemon_env = {
+    t : env;
+    tcp : Mnet.TCP.state;
+    resolver : Resolver.t;
+    query_buffer : Resolver.query_info list ref;
+    blocklist_trigger : blocklist_trigger;
+    system_password : string option;
+    hostname : [ `host ] Domain_name.t;
+  }
+
+  let update_dns_for_static_hosts (t : env) domain resolver no_hosts hostname =
     let trie = Resolver.primary_data resolver in
     let trie, changed =
       if Option.equal Domain_name.equal t.domain domain then (trie, false)
@@ -573,7 +637,7 @@ module Daemon (Resolver : RESOLVER) = struct
                            host.fixed_addr dhcp.fixed_addr)
                     t.hosts)
           in
-          if need_update then
+          if need_update then (
             match host.fixed_addr with
             | Some ip ->
                 insert_dns_records trie host.hostname domain (Ipaddr.V4 ip)
@@ -581,24 +645,513 @@ module Daemon (Resolver : RESOLVER) = struct
                 Logs.warn (fun m ->
                     m "No address recorded for %s, thus no DNS record"
                       host.hostname);
-                trie
+                trie)
           else trie)
         trie hosts
     in
     let trie =
       if changed && not no_hosts then
-        insert_dns_records trie
-          (Domain_name.to_string hostname)
-          domain
-          (Ipaddr.V4 (Ipaddr.V4.Prefix.address t.ipv4))
+        List.fold_left
+          (fun trie ip ->
+            insert_dns_records trie (Domain_name.to_string hostname) domain ip)
+          trie
+          (List.map Ipaddr.Prefix.address (configured_ips t.stack))
       else trie
     in
     t.domain <- domain;
     t.hosts <- hosts;
     Resolver.update_primary_data resolver trie
+
+  let authenticate_header =
+    ( "www-authenticate",
+      "Basic realm=\"DNSvizor wants you to authenticate to access this (use \
+       any username)\", charset=\"UTF-8\"" )
+
+  let extract_password = function
+    | Some header when String.length header >= 5 -> (
+        match
+          Base64.decode
+            (String.trim (String.sub header 5 (String.length header - 5)))
+          (*remove basic prefix and decode*)
+        with
+        | Ok decoded -> (
+            let parts = String.split_on_char ':' decoded in
+            match parts with
+            | [ password ] -> Some password
+            | _username :: password -> Some (String.concat ":" password)
+            | _ ->
+                Logs.warn (fun m -> m "password-auth: Bad authorization header");
+                None)
+        | Error _ ->
+            Logs.warn (fun m ->
+                m "password-auth: Bad base64 encoding in header");
+            None)
+    | Some _ ->
+        Logs.warn (fun m -> m "password-auth: Authorization header too short");
+        None
+    | None -> None
+
+  let with_security_headers =
+    let open Vifu.Response.Syntax in
+    let* () = Vifu.Response.add ~field:"x-frame-options" "DENY" in
+    Vifu.Response.add ~field:"content-security-policy" "frame-ancestors 'none'"
+
+  let html_response ?(status = `OK) req content =
+    let open Vifu.Response.Syntax in
+    let* () = with_security_headers in
+    let* () = Vifu.Response.add ~field:"content-type" "text/html" in
+    let* () = Vifu.Response.with_string req content in
+    Vifu.Response.respond status
+
+  let redirect_response ?(status = `See_other) req location =
+    let open Vifu.Response.Syntax in
+    let* () = with_security_headers in
+    let* () = Vifu.Response.add ~field:"location" location in
+    let* () = Vifu.Response.with_string req "" in
+    Vifu.Response.respond status
+
+  let with_auth req env k =
+    let open Vifu.Response.Syntax in
+    let hdrs = Vifu.Request.headers req in
+    let auth_password =
+      extract_password (Vifu.Headers.get hdrs "authorization")
+    in
+    let unauthorized msg =
+      let field, value = authenticate_header in
+      let* () = with_security_headers in
+      let* () = Vifu.Response.add ~field value in
+      let* () = Vifu.Response.add ~field:"content-type" "text/html" in
+      let* () = Vifu.Response.with_string req msg in
+      Vifu.Response.respond `Unauthorized
+    in
+    match (env.system_password, auth_password) with
+    | Some system_password, Some http_password ->
+        if String.equal http_password system_password then k ()
+        else (
+          Logs.warn (fun m ->
+              m "password-auth: Passwords do not match, authentication failed.");
+          unauthorized "Passwords do not match")
+    | None, _ ->
+        Logs.err (fun m -> m "password-auth: No password provided at startup");
+        unauthorized "Unikernel wasn't given a password"
+    | _, None ->
+        Logs.err (fun m -> m "password-auth: No password in http request");
+        unauthorized "User didn't provide a password"
+
+  let query_info_to_json_str qi =
+    let Resolver.{ fin; question; src; rcode; time_taken; status } = qi in
+    let qtyp =
+      match Dns.Packet.Question.qtype question with
+      | Some qtyp -> Fmt.to_to_string Dns.Packet.Question.pp_qtype qtyp
+      | None -> "NONE"
+    in
+    Format.sprintf
+      {|{ "fin": %S, "typ": %S, "domain": %S, "client": %S, "rcode": %S, "time_taken": %u, "status": %S }|}
+      (Ptime.to_rfc3339 ~tz_offset_s:0 fin)
+      qtyp
+      (Domain_name.to_string (fst question))
+      (Ipaddr.to_string src)
+      (Dns.Rcode.to_string rcode)
+      (Duration.to_ms time_taken)
+      status
+
+  let dashboard_handler req (_server : Vifu.Server.t) env =
+    let map = Metrics.get_cache () in
+    let lookup_stats name =
+      match lookup_src_by_name name with
+      | None -> []
+      | Some src -> (
+          (* TODO handle multiple measurements with different tags? *)
+          match Metrics.SM.find_opt src map with
+          | None -> []
+          | Some datas ->
+              List.concat_map
+                (fun (_tag, data) -> Metrics.Data.fields data)
+                datas)
+    in
+    let find_measurement ?(default = -2) fields field_name =
+      let field =
+        List.find_opt (fun field -> Metrics.key field = field_name) fields
+      in
+      let value = Option.map Metrics.value field in
+      match value with
+      | Some (Metrics.V (Metrics.Uint, i)) -> (i :> int)
+      | _ -> default
+    in
+    let resolv_stats =
+      let fields = lookup_stats "dns-resolver" in
+      let clients = find_measurement ~default:0 fields "clients"
+      and queries = find_measurement ~default:0 fields "queries"
+      and blocked_requests = find_measurement ~default:0 fields "blocked"
+      and errors = find_measurement ~default:0 fields "error" in
+      (clients, queries, blocked_requests, errors)
+    in
+    let dns_cache_stats =
+      let fields = lookup_stats "dns-cache" in
+      let weight = find_measurement fields "weight"
+      and capacity = find_measurement fields "capacity" in
+      (weight, capacity)
+    in
+    let resolver_timing =
+      let fields = lookup_stats "dns-resolver-timings" in
+      find_measurement ~default:0 fields "mean response"
+    in
+    let memory_stats =
+      let fields = lookup_stats "memory" in
+      let live = find_measurement fields "memory live words"
+      and free = find_measurement fields "memory free words" in
+      (live, free)
+    in
+    let gc_stats =
+      let fields = lookup_stats "gc" in
+      let live = find_measurement fields Metrics.Key.live_words
+      and free = find_measurement fields Metrics.Key.free_words in
+      (live, free)
+    in
+    let domains_on_blocklist =
+      Blocklist.number_of_blocked_domains (Resolver.primary_data env.resolver)
+    in
+    let content =
+      Statistics.statistics_page resolv_stats dns_cache_stats resolver_timing
+        memory_stats gc_stats domains_on_blocklist
+    in
+    html_response req (Dashboard.dashboard_layout ~content ())
+
+  let querylog_handler req (_server : Vifu.Server.t) _env =
+    html_response req
+      (Dashboard.dashboard_layout ~content:Query_logs.query_page ())
+
+  let api_queries_handler req (_server : Vifu.Server.t) env =
+    let open Vifu.Response.Syntax in
+    let buffered = List.map query_info_to_json_str !(env.query_buffer) in
+    let src =
+      Flux.Source.with_task ~size:0x10 @@ fun bqueue ->
+      List.iter
+        (fun data -> Flux.Bqueue.put bqueue ("data:" ^ data ^ "\n\n"))
+        buffered;
+      let rec loop () =
+        let query = Resolver.wait_query env.resolver in
+        let data = query_info_to_json_str query in
+        Flux.Bqueue.put bqueue ("data:" ^ data ^ "\n\n");
+        loop ()
+      in
+      loop ()
+    in
+    let* () = with_security_headers in
+    let* () = Vifu.Response.add ~field:"content-type" "text/event-stream" in
+    let* () = Vifu.Response.with_source req src in
+    Vifu.Response.respond `OK
+
+  let blocklist_handler req (_server : Vifu.Server.t) env =
+    with_auth req env @@ fun () ->
+    let content =
+      Blocklist.block_page
+        (Blocklist.blocked_domains (Resolver.primary_data env.resolver))
+    in
+    html_response req (Dashboard.dashboard_layout ~content ())
+
+  let configuration_handler req (_server : Vifu.Server.t) env =
+    with_auth req env @@ fun () ->
+    let content = Configuration.configuration_page env.t.configuration in
+    html_response req (Dashboard.dashboard_layout ~content ())
+
+  let domain_form =
+    let open Vifu.Multipart_form in
+    record Fun.id |+ field "domain" string |> sealr
+
+  let blocklist_add_handler req (_server : Vifu.Server.t) env =
+    with_auth req env @@ fun () ->
+    match Vifu.Request.of_multipart_form req with
+    | Ok domain -> (
+        match Domain_name.of_string domain with
+        | Error (`Msg e) ->
+            Logs.debug (fun m -> m "client wanted to add a bad domain: %s" e);
+            redirect_response ~status:`Bad_request req "/blocklist"
+        | Ok domain ->
+            let trie = Resolver.primary_data env.resolver in
+            let trie =
+              Dns_trie.insert domain Dns.Rr_map.Soa
+                (Blocklist.soa "web-ui" 0l)
+                trie
+            in
+            Resolver.update_primary_data env.resolver trie;
+            redirect_response req "/blocklist")
+    | Error (`Not_found field) ->
+        Logs.err (fun m -> m "No %s in form" field);
+        redirect_response ~status:`Bad_request req "/blocklist"
+    | Error `Invalid_multipart_form ->
+        Logs.err (fun m -> m "multipart-form error");
+        redirect_response ~status:`Bad_request req "/blocklist"
+
+  let config_form =
+    let open Vifu.Multipart_form in
+    record Fun.id |+ field "dnsmasq_config" string |> sealr
+
+  let configuration_upload_handler req (_server : Vifu.Server.t) env =
+    with_auth req env @@ fun () ->
+    match Vifu.Request.of_multipart_form req with
+    | Ok config_data -> (
+        match
+          Result.bind
+            (Dnsvizor.Config_parser.parse_file config_data)
+            (update_configuration env.t config_data)
+        with
+        | Ok (domain, no_hosts, _dnssec, _bogus_priv) ->
+            update_dns_for_static_hosts env.t domain env.resolver no_hosts
+              env.hostname;
+            (* TODO: handle domain, no_hosts, dnssec, bogus_priv *)
+            Logs.info (fun m -> m "Dnsmasq config parsed correctly");
+            redirect_response req "/configuration"
+        | Error (`Msg err) ->
+            Logs.err (fun m -> m "Error parsing dnsmasq configuration: %s" err);
+            redirect_response ~status:`Bad_request req "/configuration")
+    | Error (`Not_found field) ->
+        Logs.err (fun m -> m "No %s in form" field);
+        redirect_response ~status:`Bad_request req "/configuration"
+    | Error `Invalid_multipart_form ->
+        Logs.err (fun m -> m "multipart-form error");
+        redirect_response ~status:`Bad_request req "/configuration"
+
+  let blocklist_delete_handler req domain (_server : Vifu.Server.t) env =
+    with_auth req env @@ fun () ->
+    match Domain_name.of_string domain with
+    | Error _ ->
+        let open Vifu.Response.Syntax in
+        let* () = with_security_headers in
+        let* () = Vifu.Response.with_string req "" in
+        Vifu.Response.respond `Not_found
+    | Ok domain ->
+        let trie = Resolver.primary_data env.resolver in
+        let trie = Dns_trie.remove_all domain trie in
+        Resolver.update_primary_data env.resolver trie;
+        redirect_response req "/blocklist"
+
+  let blocklist_update_handler req (_server : Vifu.Server.t) env =
+    signal_blocklist_trigger env.blocklist_trigger;
+    redirect_response req "/blocklist"
+
+  let resolve_doh req env query =
+    let open Vifu.Response.Syntax in
+    let dst = Ipaddr.V4 (Ipaddr.V4.Prefix.address env.t.ipv4) in
+    match Resolver.resolve_external env.resolver (dst, 443) query with
+    | `Data (ttl, answer) ->
+        let* () = with_security_headers in
+        let* () =
+          Vifu.Response.add ~field:"content-type" "application/dns-message"
+        in
+        let* () =
+          Vifu.Response.add ~field:"cache-control" (Fmt.str "max-age=%lu" ttl)
+        in
+        let* () = Vifu.Response.with_string req answer in
+        Vifu.Response.respond `OK
+    | `Close ->
+        let* () = with_security_headers in
+        let* () = Vifu.Response.with_string req "" in
+        Vifu.Response.respond `Gateway_timeout
+
+  let doh_get_handler req (_server : Vifu.Server.t) env =
+    let open Vifu.Response.Syntax in
+    let target = Vifu.Request.target req in
+    let query =
+      match String.split_on_char '=' target with
+      | _ :: elts -> String.concat "=" elts
+      | [] -> ""
+    in
+    Logs.debug (fun m -> m "%s" query);
+    match Base64.decode ~alphabet:Base64.uri_safe_alphabet ~pad:false query with
+    | Ok query -> resolve_doh req env query
+    | Error (`Msg msg) ->
+        Logs.debug (fun m -> m "couldn't decode query %S: %s" query msg);
+        let* () = with_security_headers in
+        let* () = Vifu.Response.with_string req "Failed to decode query" in
+        Vifu.Response.respond `Bad_request
+
+  let doh_post_handler req (_server : Vifu.Server.t) env =
+    let data =
+      Flux.Stream.from (Vifu.Request.source req)
+      |> Flux.Stream.into Flux.Sink.string
+    in
+    resolve_doh req env data
+
+  let routes () =
+    let open Vifu.Route in
+    let open Vifu.Uri in
+    let open Vifu.Type in
+    [
+      get (rel / "main.js" /?? nil)
+      --> static_asset_response ~mime:"text/javascript;charset=utf-8"
+            ~content:Assets.main_js ~etag:Etag.main_js;
+      get (rel /?? nil) --> dashboard_handler;
+      get (rel / "dashboard" /?? nil) --> dashboard_handler;
+      get (rel / "querylog" /?? nil) --> querylog_handler;
+      get (rel / "api" / "queries" /?? nil) --> api_queries_handler;
+      get (rel / "blocklist" /?? nil) --> blocklist_handler;
+      get (rel / "configuration" /?? nil) --> configuration_handler;
+      post (m domain_form) (rel / "blocklist" / "add" /?? nil)
+      --> blocklist_add_handler;
+      post (m config_form) (rel / "configuration" / "upload" /?? nil)
+      --> configuration_upload_handler;
+      post any (rel / "blocklist" / "delete" /% string `Path /?? nil)
+      --> blocklist_delete_handler;
+      post any (rel / "blocklist" / "update" /?? nil)
+      --> blocklist_update_handler;
+      get (rel / "dns-query" /?? Vifu.Uri.any) --> doh_get_handler;
+      post any (rel / "dns-query" /?? Vifu.Uri.any) --> doh_post_handler;
+    ]
+
+  let record_queries resolver query_buffer () =
+    let rec record () =
+      let query = Resolver.wait_query resolver in
+      let max_qb_len = 10 in
+      let rest =
+        if List.length !query_buffer >= max_qb_len then List.tl !query_buffer
+        else !query_buffer
+      in
+      query_buffer := rest @ [ query ];
+      record ()
+    in
+    record ()
+
+  let update_blocklist happy_eyeballs resolver dns_blocklist =
+    let serial = ref 0l in
+    let update_one serial source =
+      let fn _meta _req (resp : Mhttp_client.response) acc chunk =
+        if Mhttp_client.Status.is_successful resp.status then
+          match chunk with
+          | Some data -> Angstrom.Buffered.feed acc (`String data)
+          | None -> Angstrom.Buffered.feed acc `Eof
+        else acc
+      in
+      let trie = Resolver.primary_data resolver in
+      let trie = Blocklist.remove_old_serial trie source serial in
+      let parse_state =
+        Angstrom.Buffered.parse (Blocklist_parser.lines source serial trie)
+      in
+      match
+        Mhttp_client.request ~happy_eyeballs ~fn ~uri:source parse_state
+      with
+      | Error e ->
+          Logs.warn (fun m ->
+              m "Failed retrieving blocklist from %S: %a" source
+                Mhttp_client.pp_error e);
+          `Network_error
+      | Ok (resp, acc) ->
+          if Mhttp_client.Status.is_successful resp.status then (
+            match Angstrom.Buffered.state_to_result acc with
+            | Error e ->
+                Logs.warn (fun m ->
+                    m "Error parsing blocklist from %S: %s" source e);
+                `Parsing_error
+            | Ok trie ->
+                Resolver.update_primary_data resolver trie;
+                `Success)
+          else (
+            Logs.warn (fun m ->
+                m "Failed retrieving blocklist from %S: %a" source
+                  Mhttp_client.Status.pp_hum resp.status);
+            `Http_error)
+    in
+    let trigger = create_blocklist_trigger () in
+    let one_week_ns = Int64.to_int (Duration.of_day 7) in
+    let rec loop sources to_retry =
+      let wait_update = Miou.async (wait_blocklist_trigger trigger) in
+      let timer =
+        Miou.async (fun () ->
+            Mkernel.sleep one_week_ns;
+            `Update)
+      in
+      let prms =
+        match to_retry with
+        | [] -> [ wait_update; timer ]
+        | _ :: _ ->
+            let retry_prm =
+              Miou.async (fun () ->
+                  Mkernel.sleep (Int64.to_int (Duration.of_sec 30));
+                  List.iter
+                    (fun (serial, source) -> ignore (update_one serial source))
+                    to_retry;
+                  `Done_retrying)
+            in
+            [ wait_update; retry_prm; timer ]
+      in
+      match Miou.await_first prms with
+      | Error exn -> raise exn
+      | Ok `Done_retrying -> loop sources []
+      | Ok `Update ->
+          serial := Int32.succ !serial;
+          let status = List.map (update_one !serial) sources in
+          let to_retry =
+            List.filter_map
+              (function
+                | source, (`Network_error | `Http_error) ->
+                    Some (!serial, source)
+                | _ -> None)
+              (List.combine sources status)
+          in
+          loop sources to_retry
+    in
+    let prm = Miou.async (fun () -> loop dns_blocklist []) in
+    (trigger, prm)
+
+  let start_resolver t resolver tcp happy_eyeballs dns_blocklist hostname ca_key
+      no_tls https_port system_password =
+    let fresh_tls () =
+      let ca = CA.make hostname (Option.get ca_key) in
+      let cert, pk = Result.get_ok ca in
+      let own_cert = `Single ([ cert ], pk) in
+      let dns_tls =
+        Tls.Config.server ~certificates:own_cert () |> Result.get_ok
+      in
+      let tls =
+        Tls.Config.server ~alpn_protocols:[ "h2"; "http/1.1" ]
+          ~certificates:own_cert ()
+      in
+      let tls = Result.get_ok tls in
+      (cert, dns_tls, tls)
+    in
+    let query_buffer = ref [] in
+    let _record_prm = Miou.async (record_queries resolver query_buffer) in
+    let blocklist_trigger, blocklist_prm =
+      update_blocklist happy_eyeballs resolver dns_blocklist
+    in
+    let env =
+      {
+        t;
+        tcp;
+        resolver;
+        query_buffer;
+        blocklist_trigger;
+        system_password;
+        hostname;
+      }
+    in
+    let rec go (certificate, dns_tls, tls) =
+      let seven_days_before_expire =
+        let _, expiring = X509.Certificate.validity certificate in
+        let diff = Ptime.diff expiring (Mkernel.now ()) in
+        let days, _ = Ptime.Span.to_d_ps diff in
+        max (Duration.of_hour 1) (Duration.of_day (max 0 (days - 7)))
+        |> Int64.to_int
+      in
+      Resolver.update_tls resolver dns_tls;
+      let cfg = Vifu.Config.v ~http ~tls https_port in
+      let bell =
+        Miou.async (fun () -> Mkernel.sleep seven_days_before_expire)
+      in
+      let srv = Miou.async (fun () -> Vifu.run ~cfg tcp (routes ()) env) in
+      let _ = Miou.await_first [ bell; srv ] in
+      go (fresh_tls ())
+    in
+    if no_tls then Miou.await_exn blocklist_prm
+    else
+      let cert, dns_tls, tls = fresh_tls () in
+      Resolver.update_tls resolver dns_tls;
+      let srv_prm = Miou.async (fun () -> go (cert, dns_tls, tls)) in
+      let _ = Miou.await_all [ blocklist_prm; srv_prm ] in
+      ()
 end
 
-module Dhcp_dns (Resolver : RESOLVER) = struct
+module Dhcp_dns = struct
   let send_tcp flow data =
     (* according to rfc 1035, sending dns messages over tcp must be preceded by 2 bytes containing the length. *)
     let len = Bytes.create 2 in
