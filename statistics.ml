@@ -47,8 +47,8 @@ let statistics_page (clients, queries, blocked_requests, errors)
                   ];
                 div
                   ~a:[ a_class [ "grid md:grid-cols-4 grid-cols-1 gap-4" ] ]
-                  (List.mapi
-                     (fun i (heading, data) ->
+                  (List.map
+                     (fun (heading, data) ->
                        div
                          ~a:
                            [
