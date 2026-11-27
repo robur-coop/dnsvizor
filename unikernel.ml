@@ -2035,6 +2035,25 @@ let run stack dns_cache dns_upstream dns_blocklist dns_block
     Dns_server.Primary.create ~trie_cache_entries:0
       ~rng:Mirage_crypto_rng.generate trie
   in
+  (match password with
+  | None ->
+      Logs.warn (fun m ->
+          m
+            "No password specified, endpoints requiring authentication won't \
+             be accessible.")
+  | Some _ -> ());
+  (if no_tls then
+     Logs.warn (fun m ->
+         m
+           "TLS is disabled, no HTTPS management interface, and no \
+            DNS-over-TLS and DNS-over-HTTPS will be available.")
+   else
+     match ca_key with
+     | None ->
+         Logs.err (fun m ->
+             m "Neither --no-tls nor --ca-seed specified. %s" ca_key_doc);
+         invalid_arg "Missing --ca-seed or --no-tls"
+     | Some _ -> ());
   let t =
     {
       stack;
