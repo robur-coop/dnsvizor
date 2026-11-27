@@ -1,6 +1,7 @@
 (* 49836 is MirageOS private enterprise number *)
 let mirage_pen = 49836l
 
+module Config_parser = Dnsvizor.Config_parser
 module Tags = Set.Make (String)
 module TagsMap = Map.Make (Tags)
 
@@ -82,14 +83,15 @@ module Net = struct
     | Error `Not_dhcp -> ()
     | Error (`Msg e) -> Logs.err (fun m -> m "Can't parse packet: %s" e)
     | Ok pkt -> (
-        let now = Ptime.to_float_s (Mkernel.now ()) |> Int32.of_float in
+        let now =
+          Mkernel.clock_monotonic () |> Int64.of_int |> Duration.to_sec
+          |> Int32.of_int
+        in
         match Dhcp_server.Input.input_pkt config t.leases pkt now with
         | Dhcp_server.Input.Silence -> ()
         | Dhcp_server.Input.Update (lease_opt, leases) ->
             (* if lease_opt is present, the lease got removed! *)
-            (match lease_opt with
-            | None -> ()
-            | Some lease -> t.lease_expired lease);
+            Option.iter t.lease_expired lease_opt;
             t.leases <- leases;
             Logs.debug (fun m ->
                 m "Received packet %a - updated lease database" Dhcp_wire.pp_pkt
@@ -115,15 +117,11 @@ module Net = struct
             in
             match res with
             | Error () -> ()
-            | Ok reply -> (
+            | Ok reply ->
                 Logs.info (fun m -> m "Sending reply %a" Dhcp_wire.pp_pkt reply);
                 t.leases <- leases;
-                try
-                  let buf = Dhcp_wire.buf_of_pkt reply in
-                  write t (Cstruct.to_string buf)
-                with exn ->
-                  Logs.err (fun m ->
-                      m "got a network error: %s" (Printexc.to_string exn)))))
+                let buf = Dhcp_wire.buf_of_pkt reply in
+                write t (Cstruct.to_string buf)))
 
   let on_packet t (pkt : Slice_bstr.t Ethernet.packet) =
     match (t.config, pkt.Ethernet.protocol) with
@@ -194,7 +192,7 @@ let process_config configuration =
     | None -> Ok ()
     | Some _ -> Error (item ^ " must only appear once")
   in
-  let rec gather acc : Dnsvizor.Config_parser.config -> _ = function
+  let rec gather acc : Config_parser.config -> _ = function
     | [] -> Ok acc
     | `Ignored :: r -> gather acc r
     | `Dhcp_range
@@ -246,7 +244,7 @@ let process_config configuration =
     | `Dhcp_option ({ option = _; _ } as dhcp_option) :: _ ->
         Error
           (Fmt.str "Don't know how to handle dhcp-option %a"
-             Dnsvizor.Config_parser.pp_dhcp_option dhcp_option)
+             Config_parser.pp_dhcp_option dhcp_option)
     | `Dhcp_host
         {
           id = None;
@@ -271,7 +269,7 @@ let process_config configuration =
     | `Dhcp_host h :: _ ->
         Error
           (Fmt.str "Don't know how to handle dhcp-host with these options: %a"
-             Dnsvizor.Config_parser.pp_dhcp_host h)
+             Config_parser.pp_dhcp_host h)
     | `Domain (_, Some _) :: _ ->
         Error "Don't know how to handle domain with address range or interface"
     | `Domain (domain, None) :: r ->
@@ -401,13 +399,11 @@ let of_commandline mac configuration ipv4 ipv4_gateway mirage_dhcp
     dhcp_configuration_of mac configuration ipv4 ipv4_gateway mirage_dhcp
       mirage_certify
   in
-  let config =
-    Fmt.to_to_string (Dnsvizor.Config_parser.pp_config `File) configuration
-  in
+  let config = Fmt.to_to_string (Config_parser.pp_config `File) configuration in
   (config, dhcp_configuration, domain, no_hosts, dnssec, bogus_priv)
 
-let update_configuration (t : env) config
-    (parsed_config : Dnsvizor.Config_parser.config) =
+let update_configuration (t : env) config (parsed_config : Config_parser.config)
+    =
   let ( let+ ) x f = Result.map f x in
   let+ dhcp_configuration, domain, no_hosts, dnssec, bogus_priv =
     Result.map_error (fun s -> `Msg s)
@@ -538,7 +534,10 @@ let lookup_src_by_name name =
 
 let rec clean_dhcp_db (t : Net.t) () =
   Mkernel.sleep 10_000_000_000;
-  let now = Ptime.to_float_s (Mkernel.now ()) |> Int32.of_float in
+  let now =
+    Mkernel.clock_monotonic () |> Int64.of_int |> Duration.to_sec
+    |> Int32.of_int
+  in
   let db, rm_leases = Dhcp_server.Lease.garbage_collect t.leases ~now in
   t.leases <- db;
   List.iter t.lease_expired rm_leases;
@@ -897,7 +896,7 @@ module Daemon = struct
     | Ok config_data -> (
         match
           Result.bind
-            (Dnsvizor.Config_parser.parse_file config_data)
+            (Config_parser.parse_file config_data)
             (update_configuration env.t config_data)
         with
         | Ok (domain, no_hosts, _dnssec, _bogus_priv) ->
@@ -1657,7 +1656,6 @@ let rng =
   Mkernel.map fn Mkernel.[] |> Mkernel.finally Mirage_crypto_rng_mkernel.kill
 
 open Cmdliner
-open Dnsvizor
 
 (* DNSmasq configuration options *)
 module Dnsmasq = struct
@@ -1945,7 +1943,7 @@ let nameserver_of_string str =
             if data = "" then Ca_certs_nss.authenticator ()
             else
               let* a = X509.Authenticator.of_string data in
-              Ok (a (fun () -> Some (Mirage_ptime.now ())))
+              Ok (a (fun () -> Some (Mkernel.now ())))
           in
           let* tls = Tls.Config.client ~authenticator ?peer_name () in
           Ok (`Tcp, `Tls (tls, ipaddr, port))
@@ -2187,7 +2185,7 @@ module Dhcp_ext = struct
       Arg.info ~doc ~docs ~docv:Config_parser.mirage_certify_docv
         [ "mirage-certify" ]
     in
-    Arg.(value & opt_all Dnsvizor.Config_parser.mirage_certify_c [] doc)
+    Arg.(value & opt_all Config_parser.mirage_certify_c [] doc)
 end
 
 let mirage_dhcp =
@@ -2200,8 +2198,7 @@ let mirage_dhcp =
     in
     List.fold_left
       (fun (default, tagged) -> function
-        | { Dnsvizor.Config_parser.tags = []; sink } ->
-            (option sink :: default, tagged)
+        | { Config_parser.tags = []; sink } -> (option sink :: default, tagged)
         | { tags = _ :: _ as tags; sink } ->
             let tags = Tags.of_list tags in
             ( default,
@@ -2218,7 +2215,7 @@ let mirage_dhcp =
     in
     List.fold_left
       (fun (default, tagged) -> function
-        | { Dnsvizor.Config_parser.tags = []; subopt_code; subopt_data } ->
+        | { Config_parser.tags = []; subopt_code; subopt_data } ->
             (option subopt_code subopt_data :: default, tagged)
         | { tags = _ :: _ as tags; subopt_code; subopt_data } ->
             let tags = Tags.of_list tags in
