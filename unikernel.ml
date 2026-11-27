@@ -1960,6 +1960,137 @@ let nameserver_of_string str =
       Ok (`Udp, `Plaintext (ipaddr, port))
   | _ -> Error (`Msg ("Unable to decode nameserver " ^ str))
 
+let run stack dns_cache dns_upstream dns_blocklist dns_block
+    strip_clone_from_hostname _accept_router_advertisements hostname
+    tlstunnel_server _tlstunnel_key dns_server dns_key ca_key no_tls
+    opportunistic_tls qname_minimisation mirage_dhcp dhcp_config mirage_certify
+    _name password https_port =
+  Mkernel.(run [ rng; stack ])
+  @@ fun _rng (stack, net, ipv4, ipv4_gateway, tcp, udp) () ->
+  let ( let@ ) finally fn = Fun.protect ~finally fn in
+  let mac = Net.mac net in
+  let parsed_config = Dnsmasq.dnsmasq dhcp_config in
+  let configuration, dhcp_config, domain, no_hosts, dnssec, add_reserved =
+    match
+      of_commandline mac parsed_config ipv4 ipv4_gateway mirage_dhcp
+        mirage_certify ()
+    with
+    | Ok r -> r
+    | Error e ->
+        Logs.err (fun m -> m "Bad configuration: %s" e);
+        invalid_arg e
+  in
+  let hed, he = Mnet_happy_eyeballs.create tcp in
+  let@ () = fun () -> Mnet_happy_eyeballs.kill hed in
+  let dns_stack = Mnet_dns.Transport.stack udp he in
+  let nameservers =
+    match dns_upstream with
+    | None -> None
+    | Some ns -> (
+        match nameserver_of_string ns with
+        | Ok (proto, io_addr) -> Some (proto, [ io_addr ])
+        | Error (`Msg e) ->
+            Logs.err (fun m -> m "Bad --dns-upstream %S: %s" ns e);
+            invalid_arg e)
+  in
+  let dns_client =
+    Mnet_dns.create ?cache_size:dns_cache ?nameservers dns_stack
+  in
+  let dns_transport = Mnet_dns.transport dns_client in
+  let@ () = fun () -> Mnet_dns.Transport.kill dns_transport in
+  let getaddrinfo v4_or_v6 nam =
+    match v4_or_v6 with
+    | `A ->
+        Mnet_dns.getaddrinfo dns_client Dns.Rr_map.A nam
+        |> Result.map (fun (_ttl, v4s) ->
+            Ipaddr.V4.Set.to_seq v4s
+            |> Seq.map (fun v4 -> Ipaddr.V4 v4)
+            |> Ipaddr.Set.of_seq)
+    | `AAAA ->
+        Mnet_dns.getaddrinfo dns_client Dns.Rr_map.Aaaa nam
+        |> Result.map (fun (_ttl, v6s) ->
+            Ipaddr.V6.Set.to_seq v6s
+            |> Seq.map (fun v6 -> Ipaddr.V6 v6)
+            |> Ipaddr.Set.of_seq)
+  in
+  Mnet_happy_eyeballs.inject he getaddrinfo;
+  let reporter = Metrics.cache_reporter () in
+  Metrics.set_reporter reporter;
+  let used_metrics =
+    [ "dns-resolver"; "dns-cache"; "dns-resolver-timings"; "memory"; "gc" ]
+  in
+  List.iter
+    (fun src_name ->
+      match lookup_src_by_name src_name with
+      | None -> Logs.warn (fun m -> m "couldn't find metrics src %s" src_name)
+      | Some src -> Metrics.Src.enable src)
+    used_metrics;
+  let primary_t =
+    let trie = insert_dns_rev_soa Dns_trie.empty (configured_ips stack) in
+    let trie =
+      List.fold_left
+        (Blocklist.add_single_block "boot-parameter")
+        trie dns_block
+    in
+    Dns_server.Primary.create ~trie_cache_entries:0
+      ~rng:Mirage_crypto_rng.generate trie
+  in
+  let t =
+    {
+      stack;
+      net;
+      mac;
+      ipv4;
+      ipv4_gateway;
+      mirage_dhcp;
+      mirage_certify;
+      domain = None;
+      hosts = [];
+      configuration;
+    }
+  in
+  let _clean_prm = Miou.async (clean_dhcp_db net) in
+  let features, stub =
+    match dns_upstream with
+    | None ->
+        Logs.info (fun m -> m "using a recursive resolver");
+        let features =
+          (if dnssec then [ `Dnssec ] else [])
+          @ (if qname_minimisation then [ `Qname_minimisation ] else [])
+          @
+          if opportunistic_tls then [ `Opportunistic_tls_authoritative ] else []
+        in
+        (features, None)
+    | Some ns ->
+        Logs.info (fun m -> m "using a stub resolver, forwarding to %s" ns);
+        if dnssec then
+          Logs.warn (fun m -> m "ignoring DNSSec, using a stub resolver");
+        if qname_minimisation then
+          Logs.warn (fun m ->
+              m "ignoring qname minimisation, using a stub resolver");
+        if opportunistic_tls then
+          Logs.warn (fun m ->
+              m "ignoring opportunistic TLS, using a stub resolver");
+        ([], Some dns_client)
+  in
+  let resolver, resolver_daemon =
+    Resolver.create ~add_reserved ~features ?cache_size:dns_cache ?stub tcp udp
+      primary_t
+  in
+  let@ () = fun () -> Resolver.kill resolver_daemon in
+  net.lease_acquired <-
+    (fun lease ~pkt:_ ~ours ->
+      Dhcp_dns.dhcp_lease_cb tcp resolver domain lease ~ours
+        strip_clone_from_hostname dns_key dns_server tlstunnel_server);
+  net.lease_expired <-
+    (fun lease ->
+      Dhcp_dns.dhcp_lease_expired tcp resolver domain lease dns_key dns_server
+        tlstunnel_server);
+  net.config <- Some dhcp_config;
+  Daemon.update_dns_for_static_hosts t domain resolver no_hosts hostname;
+  Daemon.start_resolver t resolver tcp he dns_blocklist hostname ca_key no_tls
+    https_port password
+
 let accept_router_advertisements =
   let doc =
     Arg.info ~docs:Manpage.s_none
