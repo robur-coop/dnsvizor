@@ -7,7 +7,13 @@
  (libraries
   mkernel
   mnet
+  mnet.ethernet
+  mnet.arpv4
+  mnet.ipv4
+  mnet.icmpv4
+  mnet.ipv6
   mnet-cli
+  mnet-happy-eyeballs
   mnet-dns
   mnet-dns.cli
   mnet-dhcp
@@ -17,17 +23,23 @@
   utcp
   cmdliner
   mhttp
+  mhttp-client
   dns-server
   dns-certify
+  ca-certs-nss
   x509
   gmp
   fmt
   mnet-tls
   tyxml
   ptime
+  duration
   digestif
   dnsvizor-csr
-  dnsvizor)
+  dnsvizor
+  dns-resolver
+  hxd.core
+  hxd.string)
  (foreign_stubs
   (language c)
   (names manifest)))
