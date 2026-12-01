@@ -74,6 +74,8 @@ module Net = struct
       ours:Dhcp_wire.dhcp_option list ->
       (Dhcp_wire.dhcp_option list, unit) result;
     mutable lease_expired : Dhcp_server.Lease.t -> unit;
+    mutex : Miou.Mutex.t;
+    orphans : unit Miou.orphans;
   }
 
   let write t str = Mkernel.Net.write_string t.net str
@@ -123,13 +125,29 @@ module Net = struct
                 let buf = Dhcp_wire.buf_of_pkt reply in
                 write t (Cstruct.to_string buf)))
 
+  let rec clean_up_orphans orphans =
+    match Miou.care orphans with
+    | None | Some None -> ()
+    | Some (Some prm) ->
+        (match Miou.await prm with
+        | Ok () -> ()
+        | Error exn ->
+            Logs.err (fun m ->
+                m "Unexpected exception in DHCP handler: %s"
+                  (Printexc.to_string exn)));
+        clean_up_orphans orphans
+
   let on_packet t (pkt : Slice_bstr.t Ethernet.packet) =
     match (t.config, pkt.Ethernet.protocol) with
     | Some config, Ethernet.IPv4 ->
         let { Slice.buf; off; len } = pkt.Ethernet.payload in
         let frame = Bstr.sub_string buf ~off:0 ~len:(off + len) in
         let cs = Cstruct.of_string frame in
-        if Dhcp_wire.is_dhcp cs (Cstruct.length cs) then handle_dhcp t config cs
+        if Dhcp_wire.is_dhcp cs (Cstruct.length cs) then (
+          clean_up_orphans t.orphans;
+          ignore
+            (Miou.async ~orphans:t.orphans (fun () ->
+                 Miou.Mutex.protect t.mutex (fun () -> handle_dhcp t config cs))))
         else Ethernet.uninteresting_packet ()
     | _ -> Ethernet.uninteresting_packet ()
 
@@ -137,7 +155,17 @@ module Net = struct
     let leases = Dhcp_server.Lease.make_db () in
     let lease_acquired _ ~pkt:_ ~ours:_ = Ok [] in
     let lease_expired _ = () in
-    { net; config = None; leases; lease_acquired; lease_expired }
+    let mutex = Miou.Mutex.create () in
+    let orphans = Miou.orphans () in
+    {
+      net;
+      config = None;
+      leases;
+      lease_acquired;
+      lease_expired;
+      mutex;
+      orphans;
+    }
 
   let mac t = Macaddr.of_octets_exn (Mkernel.Net.mac t.net :> string)
 end
@@ -538,8 +566,12 @@ let rec clean_dhcp_db (t : Net.t) () =
     Mkernel.clock_monotonic () |> Int64.of_int |> Duration.to_sec
     |> Int32.of_int
   in
-  let db, rm_leases = Dhcp_server.Lease.garbage_collect t.leases ~now in
-  t.leases <- db;
+  let rm_leases =
+    Miou.Mutex.protect t.mutex (fun () ->
+        let db, rm_leases = Dhcp_server.Lease.garbage_collect t.leases ~now in
+        t.leases <- db;
+        rm_leases)
+  in
   List.iter t.lease_expired rm_leases;
   clean_dhcp_db t ()
 
