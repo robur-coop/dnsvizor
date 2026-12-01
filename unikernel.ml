@@ -1422,23 +1422,36 @@ module Dhcp_dns = struct
     | None, _ -> Logs.info (fun m -> m "no DNS key provided")
     | _, None -> Logs.info (fun m -> m "no DNS server IP provided")
 
-  let send_command_to_tlstunnel tcp ip name cmd =
+  let send_command_to_tlstunnel tcp ip _secret name cmd =
     let data = Tlstunnel.cmd_to_str cmd in
     try
       let flow = Mnet.TCP.connect ~kind:Mnet.TCP.Direct tcp (ip, 1234) in
-      match send_tcp flow data with
+      let write_res =
+        try
+          Mnet.TCP.write flow data;
+          Ok ()
+        with exn ->
+          Mnet.TCP.close flow;
+          Error (Printexc.to_string exn)
+      in
+      match write_res with
       | Error e ->
           Logs.err (fun m ->
               m "Failed to write to TLSTUNNEL server %a: %s" Ipaddr.pp ip e)
       | Ok () -> (
-          let reply = read_tcp flow in
+          let reply = Mnet.TCP.read flow in
           Mnet.TCP.close flow;
           match reply with
-          | Error e ->
+          | Error `Eof ->
               Logs.err (fun m ->
-                  m "Failed to read from TLSTUNNEL server %a: %s" Ipaddr.pp ip e)
-          | Ok data -> (
-              match Tlstunnel.cmd_of_str data with
+                  m "Expected an answer from TLSTUNNEL server %a, got eof"
+                    Ipaddr.pp ip)
+          | Error `Refused ->
+              Logs.err (fun m ->
+                  m "Failed to read from TLSTUNNEL server %a: refused" Ipaddr.pp
+                    ip)
+          | Ok chunks -> (
+              match Tlstunnel.cmd_of_str (String.concat "" chunks) with
               | Ok (Result (0, _)) ->
                   Logs.app (fun m ->
                       m "recorded %a in TLSTUNNEL" Domain_name.pp name)
@@ -1459,34 +1472,37 @@ module Dhcp_dns = struct
           m "cannot reach the TLSTUNNEL server %a: %s" Ipaddr.pp ip
             (Printexc.to_string exn))
 
-  let update_tlstunnel tcp lease name tlstunnel_server =
+  let update_tlstunnel tcp lease name tlstunnel_key tlstunnel_server =
     match Domain_name.host name with
     | Error (`Msg msg) ->
         Logs.err (fun m ->
             m "cannot construct a host from %a: %s" Domain_name.pp name msg)
     | Ok name -> (
-        match tlstunnel_server with
-        | Some ip ->
+        match (tlstunnel_key, tlstunnel_server) with
+        | Some secret, Some ip ->
             let cmd =
               Tlstunnel.Add (name, Ipaddr.V4 lease.Dhcp_server.Lease.addr, 80)
             in
-            send_command_to_tlstunnel tcp ip name cmd
-        | None -> Logs.info (fun m -> m "no TLSTUNNEL server IP provided"))
+            send_command_to_tlstunnel tcp ip secret name cmd
+        | None, _ -> Logs.info (fun m -> m "no TLSTUNNEL key provided")
+        | _, None -> Logs.info (fun m -> m "no TLSTUNNEL server IP provided"))
 
-  let remove_tlstunnel tcp name tlstunnel_server =
+  let remove_tlstunnel tcp name tlstunnel_key tlstunnel_server =
     match Domain_name.host name with
     | Error (`Msg msg) ->
         Logs.err (fun m ->
             m "cannot construct a host from %a: %s" Domain_name.pp name msg)
     | Ok name -> (
-        match tlstunnel_server with
-        | Some ip ->
+        match (tlstunnel_key, tlstunnel_server) with
+        | Some secret, Some ip ->
             let cmd = Tlstunnel.Remove name in
-            send_command_to_tlstunnel tcp ip name cmd
-        | None -> Logs.info (fun m -> m "no TLSTUNNEL server IP provided"))
+            send_command_to_tlstunnel tcp ip secret name cmd
+        | None, _ -> Logs.info (fun m -> m "no TLSTUNNEL key provided")
+        | _, None -> Logs.info (fun m -> m "no TLSTUNNEL server IP provided"))
 
   let dhcp_lease_cb tcp resolver domain lease ~ours:options'
-      strip_clone_from_hostname dns_key dns_server tlstunnel_server =
+      strip_clone_from_hostname dns_key dns_server tlstunnel_key
+      tlstunnel_server =
     let options = lease.Dhcp_server.Lease.client_requested_options in
     let strip_mirage_certify options =
       List.filter_map
@@ -1548,7 +1564,7 @@ module Dhcp_dns = struct
       | Some (Dhcp_wire.Client_fqdn (flags, name)) ->
           if List.mem `Server_A flags && not (List.mem `No_update flags) then (
             let r = update_dns tcp lease name dns_key dns_server in
-            update_tlstunnel tcp lease name tlstunnel_server;
+            update_tlstunnel tcp lease name tlstunnel_key tlstunnel_server;
             (Some name, r))
           else (None, [])
       | None ->
@@ -1639,7 +1655,7 @@ module Dhcp_dns = struct
           Ok (options' @ new_options)
 
   let dhcp_lease_expired tcp resolver domain lease dns_key dns_server
-      tlstunnel_server =
+      tlstunnel_key tlstunnel_server =
     let options = lease.Dhcp_server.Lease.client_requested_options in
     (match
        List.find_opt
@@ -1675,7 +1691,7 @@ module Dhcp_dns = struct
     | Some (Dhcp_wire.Client_fqdn (flags, name)) ->
         if List.mem `Server_A flags && not (List.mem `No_update flags) then (
           remove_dns tcp name dns_key dns_server;
-          remove_tlstunnel tcp name tlstunnel_server)
+          remove_tlstunnel tcp name tlstunnel_key tlstunnel_server)
         else ()
     | None -> Logs.info (fun m -> m "no client FQDN requested")
     | Some _ -> assert false
@@ -1992,7 +2008,7 @@ let nameserver_of_string str =
 
 let run stack dns_cache dns_upstream dns_blocklist dns_block
     strip_clone_from_hostname _accept_router_advertisements hostname
-    tlstunnel_server _tlstunnel_key dns_server dns_key ca_key no_tls
+    tlstunnel_server tlstunnel_key dns_server dns_key ca_key no_tls
     opportunistic_tls qname_minimisation mirage_dhcp dhcp_config mirage_certify
     _name password https_port =
   Mkernel.(run [ rng; stack ])
@@ -2130,11 +2146,12 @@ let run stack dns_cache dns_upstream dns_blocklist dns_block
   net.lease_acquired <-
     (fun lease ~pkt:_ ~ours ->
       Dhcp_dns.dhcp_lease_cb tcp resolver domain lease ~ours
-        strip_clone_from_hostname dns_key dns_server tlstunnel_server);
+        strip_clone_from_hostname dns_key dns_server tlstunnel_key
+        tlstunnel_server);
   net.lease_expired <-
     (fun lease ->
       Dhcp_dns.dhcp_lease_expired tcp resolver domain lease dns_key dns_server
-        tlstunnel_server);
+        tlstunnel_key tlstunnel_server);
   net.config <- Some dhcp_config;
   Daemon.update_dns_for_static_hosts t domain resolver no_hosts hostname;
   Daemon.start_resolver t resolver tcp he dns_blocklist hostname ca_key no_tls
