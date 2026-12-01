@@ -579,8 +579,8 @@ let static_asset_response ~etag =
         let* () = Vifu.Response.with_string req "" in
         Vifu.Response.respond `Not_modified
     | _ ->
-        let* () = Vifu.Response.add ~field:"Content-Type" mime in
-        let* () = Vifu.Response.add ~field:"ETag" etag in
+        let* () = Vifu.Response.add ~field:"content-type" mime in
+        let* () = Vifu.Response.add ~field:"etag" etag in
         let* () = Vifu.Response.with_string req content in
         Vifu.Response.respond `OK
 
