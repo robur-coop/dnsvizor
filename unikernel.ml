@@ -1204,16 +1204,24 @@ module Dhcp_dns = struct
       | _ -> Error "an unknown error occured")
 
   let read_tcp flow =
-    match Mnet.TCP.read flow with
-    | Ok data ->
-        let res = String.concat "" data in
-        if String.length res >= 2 then
-          let len = String.get_uint16_be res 0 in
-          if String.length res >= 2 + len then Ok (String.sub res 2 len)
-          else Error "received short DNS reply"
-        else Error "received a too short DNS reply"
-    | Error `Eof -> Error "end of file"
-    | Error `Refused -> Error "refused"
+    let buf = Buffer.create 512 in
+    let rec read_until target =
+      if Buffer.length buf >= target then Ok ()
+      else
+        match Mnet.TCP.read flow with
+        | Ok chunks ->
+            List.iter (Buffer.add_string buf) chunks;
+            read_until target
+        | Error `Eof -> Error "end of file"
+        | Error `Refused -> Error "refused"
+    in
+    match read_until 2 with
+    | Error _ as e -> e
+    | Ok () -> (
+        let len = String.get_uint16_be (Buffer.sub buf 0 2) 0 in
+        match read_until (2 + len) with
+        | Error _ as e -> e
+        | Ok () -> Ok (Buffer.sub buf 2 len))
 
   let query_certificate flow name csr =
     match
