@@ -412,13 +412,15 @@ let dhcp_configuration_of mac config ipv4 ipv4_gateway mirage_dhcp
       dhcp_hosts
   in
   let max_lease_time = Option.map (fun lt -> lt * 2) default_lease_time in
-  let dhcp_config =
-    Dhcp_server.Config.make ?hostname:None ?default_lease_time ?max_lease_time
-      ~hosts ~addr_tuple:(ipv4_address, mac)
-      ~network:(Ipaddr.V4.Prefix.prefix ipv4)
-      ~range ~options ()
-  in
-  Ok (dhcp_config, domain, no_hosts, dnssec, bogus_priv)
+  try
+    let dhcp_config =
+      Dhcp_server.Config.make ?hostname:None ?default_lease_time ?max_lease_time
+        ~hosts ~addr_tuple:(ipv4_address, mac)
+        ~network:(Ipaddr.V4.Prefix.prefix ipv4)
+        ~range ~options ()
+    in
+    Ok (dhcp_config, domain, no_hosts, dnssec, bogus_priv)
+  with Invalid_argument msg -> Error msg
 
 let of_commandline mac configuration ipv4 ipv4_gateway mirage_dhcp
     mirage_certify () =
