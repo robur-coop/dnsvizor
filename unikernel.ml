@@ -969,8 +969,10 @@ module Daemon = struct
 
   let resolve_doh req env query =
     let open Vifu.Response.Syntax in
+    (* Vifu.Request does not expose the remote peer address yet, so we pass
+       DNSvizor's own IPv4 as a placeholder for query logging and metrics. *)
     let dst = Ipaddr.V4 (Ipaddr.V4.Prefix.address env.t.ipv4) in
-    match Resolver.resolve_external env.resolver (dst, 443) query with
+    match Resolver.resolve_external env.resolver dst query with
     | `Data (ttl, answer) ->
         let* () = with_security_headers in
         let* () =

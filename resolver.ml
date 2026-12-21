@@ -1004,7 +1004,7 @@ let update_tls t cfg =
   if Option.is_none t.tls_server then
     t.tls_server <- Some (Miou.async @@ fun () -> on_tls t)
 
-let resolve_external t (dst, _port) data =
+let resolve_external t dst data =
   let port = random_src_port () in
   let ivar = Miou.Computation.create () in
   let () =
