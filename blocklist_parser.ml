@@ -77,15 +77,13 @@ let empty_line =
 
 let line source =
   skippable_ws
-  *>
-  let* pos = pos in
-  choice ~failure_msg:"This shouldn't happen"
-    [
-      empty_line *> return [];
-      host source <?> "host line";
-      (comment <?> "comment") *> return [];
-      (skip_garbage source <?> "skip garbage") *> return [];
-    ]
+  *> choice ~failure_msg:"This shouldn't happen"
+       [
+         empty_line *> return [];
+         host source <?> "host line";
+         (comment <?> "comment") *> return [];
+         (skip_garbage source <?> "skip garbage") *> return [];
+       ]
   <* skippable_ws <* option () comment
   <* (end_of_line <|> end_of_input)
 
