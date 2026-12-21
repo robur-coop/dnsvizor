@@ -1954,7 +1954,8 @@ let setup_stack ~name ipv4 gateway ipv6 ipv6_gateway =
     in
     match connect () with
     | Ok res -> res
-    | Error _ -> failwith "Failed to initialize network stack"
+    | Error `MTU_too_small ->
+        failwith "Failed to initialize network stack: MTU too small"
   in
   Mkernel.(map fn [ net name ])
   |> Mkernel.finally (fun (stack, _, _, _, _, _) -> kill_stack stack)
