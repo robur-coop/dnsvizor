@@ -1716,10 +1716,10 @@ let rng =
   in
   Mkernel.map fn Mkernel.[] |> Mkernel.finally Mirage_crypto_rng_mkernel.kill
 
-open Cmdliner
-
 (* DNSmasq configuration options *)
 module Dnsmasq = struct
+  open Cmdliner
+
   let s_dnsmasq = "DNSMASQ-COMPATIBLE OPTIONS"
 
   (* TODO support multiple dhcp-range statements *)
@@ -1960,7 +1960,7 @@ let setup_stack ~name ipv4 gateway ipv6 ipv6_gateway =
   |> Mkernel.finally (fun (stack, _, _, _, _, _) -> kill_stack stack)
 
 let setup_stack name =
-  let open Term in
+  let open Cmdliner.Term in
   const (setup_stack ~name)
   $ Mnet_cli.ipv4 $ Mnet_cli.ipv4_gateway $ Mnet_cli.ipv6
   $ Mnet_cli.ipv6_gateway
@@ -2169,6 +2169,8 @@ let run stack dns_cache dns_upstream dns_blocklist dns_block
   Daemon.update_dns_for_static_hosts t domain resolver no_hosts hostname;
   Daemon.start_resolver t resolver tcp he dns_blocklist hostname ca_key no_tls
     https_port password
+
+open Cmdliner
 
 let accept_router_advertisements =
   let doc =
