@@ -763,7 +763,7 @@ module Daemon = struct
     in
     match (env.system_password, auth_password) with
     | Some system_password, Some http_password ->
-        if String.equal http_password system_password then k ()
+        if Eqaf.equal http_password system_password then k ()
         else (
           Logs.warn (fun m ->
               m "password-auth: Passwords do not match, authentication failed.");

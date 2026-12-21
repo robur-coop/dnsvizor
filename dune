@@ -35,6 +35,7 @@
   ptime
   duration
   digestif
+  eqaf
   dnsvizor-csr
   dnsvizor
   dns-resolver

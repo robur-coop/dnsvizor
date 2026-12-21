@@ -47,6 +47,7 @@ depends: [
   "ptime"
   "duration"
   "digestif"
+  "eqaf"
   "hxd"
   "mcrunch"
   "mfetch"
