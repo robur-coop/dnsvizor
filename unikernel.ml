@@ -793,6 +793,7 @@ module Daemon = struct
       status
 
   let dashboard_handler req (_server : Vifu.Server.t) env =
+    (* TODO: switch from Metrics to Tally *)
     let map = Metrics.get_cache () in
     let lookup_stats name =
       match lookup_src_by_name name with
