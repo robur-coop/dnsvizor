@@ -639,6 +639,12 @@ let http =
   in
   `Both (h1, h2)
 
+let ca_certs_authenticator () =
+  let time () = Some (Mkernel.now ()) in
+  Result.map
+    (fun cas -> X509.Authenticator.chain_of_trust ~time cas)
+    Ca_certs_nss.trust_anchors
+
 module Daemon = struct
   type daemon_env = {
     t : env;
@@ -1054,6 +1060,7 @@ module Daemon = struct
     record ()
 
   let update_blocklist happy_eyeballs resolver dns_blocklist =
+    let authenticator = Result.get_ok (ca_certs_authenticator ()) in
     let serial = ref 0l in
     let update_one serial source =
       let fn _meta _req (resp : Mhttp_client.response) acc chunk =
@@ -1069,7 +1076,8 @@ module Daemon = struct
         Angstrom.Buffered.parse (Blocklist_parser.lines source serial trie)
       in
       match
-        Mhttp_client.request ~happy_eyeballs ~fn ~uri:source parse_state
+        Mhttp_client.request ~authenticator ~happy_eyeballs ~fn ~uri:source
+          parse_state
       with
       | Error e ->
           Logs.warn (fun m ->
@@ -1987,7 +1995,7 @@ let nameserver_of_string str =
           let* ipaddr, port =
             Ipaddr.with_port_of_string ~default:853 nameserver
           in
-          let* authenticator = Ca_certs_nss.authenticator () in
+          let* authenticator = ca_certs_authenticator () in
           let* tls = Tls.Config.client ~authenticator () in
           Ok (`Tcp, `Tls (tls, ipaddr, port))
       | nameserver :: opt_hostname :: authenticator ->
@@ -2004,7 +2012,7 @@ let nameserver_of_string str =
                 (None, String.concat "!" (opt_hostname :: authenticator))
           in
           let* authenticator =
-            if data = "" then Ca_certs_nss.authenticator ()
+            if data = "" then ca_certs_authenticator ()
             else
               let* a = X509.Authenticator.of_string data in
               Ok (a (fun () -> Some (Mkernel.now ())))
