@@ -1932,7 +1932,7 @@ let setup_stack ~name ipv4 gateway ipv6 ipv6_gateway =
       let* ipv4_state = IPv4.create eth arpv4 ?gateway ~cidr:ipv4 () in
       let* ipv6_state, ipv6d = IPv6.create eth ipv6 ?gateway:ipv6_gateway in
       let icmpv4 = ICMPv4.handler ipv4_state in
-      let tcpd, tcp = Mnet.TCP.create ~name:"dnsvizor" ipv4_state ipv6_state in
+      let tcpd, tcp = Mnet.TCP.create ~name ipv4_state ipv6_state in
       let udp = Mnet.UDP.create ipv4_state ipv6_state in
       IPv4.set_handler ipv4_state (ipv4_handler icmpv4 udp tcp);
       IPv6.set_handler ipv6_state (ipv6_handler ipv6_state udp tcp);
