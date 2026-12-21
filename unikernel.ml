@@ -423,7 +423,7 @@ let dhcp_configuration_of mac config ipv4 ipv4_gateway mirage_dhcp
   with Invalid_argument msg -> Error msg
 
 let of_commandline mac configuration ipv4 ipv4_gateway mirage_dhcp
-    mirage_certify () =
+    mirage_certify =
   let ( let+ ) x f = Result.map f x in
   let+ dhcp_configuration, domain, no_hosts, dnssec, bogus_priv =
     dhcp_configuration_of mac configuration ipv4 ipv4_gateway mirage_dhcp
@@ -2033,7 +2033,7 @@ let run stack dns_cache dns_upstream dns_blocklist dns_block
   let configuration, dhcp_config, domain, no_hosts, dnssec, add_reserved =
     match
       of_commandline mac parsed_config ipv4 ipv4_gateway mirage_dhcp
-        mirage_certify ()
+        mirage_certify
     with
     | Ok r -> r
     | Error e ->
